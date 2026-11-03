@@ -18,6 +18,7 @@ const tables = [
         ciudad VARCHAR(100),
         pais VARCHAR(100),
         url_foto_perfil TEXT,
+        push_token VARCHAR(255) NULL,
         rol ENUM('player', 'owner', 'admin') DEFAULT 'player',
         fecha_registro DATETIME DEFAULT CURRENT_TIMESTAMP,
         ultimo_login DATETIME,
@@ -221,8 +222,10 @@ const tables = [
         puntos_visitante INT DEFAULT 0,
         lugar TEXT,
         jornada INT DEFAULT 1,
+        grupo_numero INT DEFAULT NULL,
         estado ENUM('programado', 'en_curso', 'finalizado', 'cancelado') DEFAULT 'programado',
         partido_siguiente_id INT DEFAULT NULL,
+        creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         FOREIGN KEY (fase_id) REFERENCES fases(id) ON DELETE CASCADE,
         FOREIGN KEY (escenario_id) REFERENCES escenarios_deportivos(id) ON DELETE SET NULL,
@@ -279,6 +282,60 @@ const tables = [
   }
 ];
 
+// Helper para agregar una columna si no existe de forma segura (compatible con MySQL 5.7 y 8.x)
+async function addColumnIfNotExists(tableName, columnName, columnDefinition) {
+  try {
+    const [columns] = await db.query(
+      `SELECT COLUMN_NAME 
+       FROM INFORMATION_SCHEMA.COLUMNS 
+       WHERE TABLE_SCHEMA = DATABASE() 
+         AND TABLE_NAME = ? 
+         AND COLUMN_NAME = ?`,
+      [tableName, columnName]
+    );
+
+    if (columns.length === 0) {
+      await db.query(`ALTER TABLE \`${tableName}\` ADD COLUMN \`${columnName}\` ${columnDefinition}`);
+      console.log(`✅ Columna "${columnName}" agregada a la tabla "${tableName}".`);
+    } else {
+      console.log(`ℹ️ Columna "${columnName}" ya existe en la tabla "${tableName}".`);
+    }
+  } catch (error) {
+    if (error.code === 'ER_DUP_FIELDNAME' || error.errno === 1060) {
+      console.log(`ℹ️ Columna "${columnName}" ya existe en la tabla "${tableName}".`);
+    } else {
+      console.warn(`⚠️ Advertencia al agregar columna "${columnName}" a "${tableName}":`, error.message);
+    }
+  }
+}
+
+// Helper para agregar una clave foránea o restricción si no existe
+async function addConstraintIfNotExists(tableName, constraintName, constraintDefinition) {
+  try {
+    const [constraints] = await db.query(
+      `SELECT CONSTRAINT_NAME 
+       FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS 
+       WHERE TABLE_SCHEMA = DATABASE() 
+         AND TABLE_NAME = ? 
+         AND CONSTRAINT_NAME = ?`,
+      [tableName, constraintName]
+    );
+
+    if (constraints.length === 0) {
+      await db.query(`ALTER TABLE \`${tableName}\` ADD CONSTRAINT \`${constraintName}\` ${constraintDefinition}`);
+      console.log(`✅ Restricción "${constraintName}" agregada a la tabla "${tableName}".`);
+    } else {
+      console.log(`ℹ️ Restricción "${constraintName}" ya existe en la tabla "${tableName}".`);
+    }
+  } catch (error) {
+    if (error.code === 'ER_DUP_KEYNAME' || error.errno === 1061 || error.errno === 1826) {
+      console.log(`ℹ️ Restricción "${constraintName}" ya existe en la tabla "${tableName}".`);
+    } else {
+      console.warn(`⚠️ Advertencia al agregar restricción "${constraintName}" a "${tableName}":`, error.message);
+    }
+  }
+}
+
 async function initDb() {
   console.log('Iniciando verificación de base de datos...');
   for (const table of tables) {
@@ -292,56 +349,53 @@ async function initDb() {
   console.log('✅ Proceso de creación de tablas finalizado.');
 
   console.log('Iniciando migraciones incrementales...');
-  const migrations = [
+
+  // Migración de columnas de manera segura
+  const columnsToAdd = [
+    { table: 'campeonato', column: 'campeon_id', definition: 'INT NULL' },
+    { table: 'invitacion_campeonatos', column: 'tipo', definition: "ENUM('invitacion', 'solicitud_union') DEFAULT 'invitacion'" },
+    { table: 'partidos', column: 'lugar', definition: 'TEXT' },
+    { table: 'partidos', column: 'jornada', definition: 'INT DEFAULT 1' },
+    { table: 'partidos', column: 'creado_en', definition: 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP' },
+    { table: 'partidos', column: 'grupo_numero', definition: 'INT DEFAULT NULL' },
+    { table: 'usuario', column: 'push_token', definition: 'VARCHAR(255) NULL' },
+    { table: 'mensajes', column: 'campeonato_id', definition: 'INT NULL' },
+    { table: 'fases', column: 'numero_grupos', definition: 'INT DEFAULT NULL' },
+    { table: 'fases', column: 'tamano_grupo', definition: 'INT DEFAULT NULL' },
+    { table: 'fases', column: 'clasificados_por_grupo', definition: 'INT DEFAULT NULL' }
+  ];
+
+  for (const item of columnsToAdd) {
+    await addColumnIfNotExists(item.table, item.column, item.definition);
+  }
+
+  // Migración de restricciones / Foreign Keys
+  const constraintsToAdd = [
     {
-      name: 'Add campeon_id to campeonato',
-      query: 'ALTER TABLE campeonato ADD COLUMN IF NOT EXISTS campeon_id INT NULL'
+      table: 'campeonato',
+      name: 'fk_campeon_equipo',
+      definition: 'FOREIGN KEY (campeon_id) REFERENCES equipo(id) ON DELETE SET NULL'
     },
     {
-      name: 'Add fk_campeon_equipo to campeonato',
-      query: 'ALTER TABLE campeonato ADD CONSTRAINT fk_campeon_equipo FOREIGN KEY (campeon_id) REFERENCES equipo(id) ON DELETE SET NULL',
-      ignoreError: true
-    },
-    {
-      name: 'Add tipo to invitacion_campeonatos',
-      query: "ALTER TABLE invitacion_campeonatos ADD COLUMN IF NOT EXISTS tipo ENUM('invitacion', 'solicitud_union') DEFAULT 'invitacion'"
-    },
-    {
-      name: 'Add lugar to partidos',
-      query: 'ALTER TABLE partidos ADD COLUMN IF NOT EXISTS lugar TEXT'
-    },
-    {
-      name: 'Add jornada to partidos',
-      query: 'ALTER TABLE partidos ADD COLUMN IF NOT EXISTS jornada INT DEFAULT 1'
-    },
-    {
-      name: 'Add creado_en to partidos',
-      query: 'ALTER TABLE partidos ADD COLUMN IF NOT EXISTS creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP'
-    },
-    {
-      name: 'Add grupo_numero to partidos',
-      query: 'ALTER TABLE partidos ADD COLUMN IF NOT EXISTS grupo_numero INT DEFAULT NULL'
-    },
-    {
-      name: 'Add push_token to usuario',
-      query: 'ALTER TABLE usuario ADD COLUMN IF NOT EXISTS push_token VARCHAR(255) NULL'
-    },
-    {
-      name: 'Add campeonato_id to mensajes',
-      query: 'ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS campeonato_id INT NULL'
-    },
-    {
-      name: 'Add fk_campeonato_mensajes to mensajes',
-      query: 'ALTER TABLE mensajes ADD CONSTRAINT fk_campeonato_mensajes FOREIGN KEY (campeonato_id) REFERENCES campeonato(id) ON DELETE CASCADE',
-      ignoreError: true
-    },
+      table: 'mensajes',
+      name: 'fk_campeonato_mensajes',
+      definition: 'FOREIGN KEY (campeonato_id) REFERENCES campeonato(id) ON DELETE CASCADE'
+    }
+  ];
+
+  for (const item of constraintsToAdd) {
+    await addConstraintIfNotExists(item.table, item.name, item.definition);
+  }
+
+  // Modificaciones adicionales de columnas
+  const modifications = [
     {
       name: 'Update rol_usuario ENUM in miembros_equipo',
       query: "ALTER TABLE miembros_equipo MODIFY COLUMN rol_usuario ENUM('jugador', 'capitan', 'entrenador', 'suplente') DEFAULT 'jugador'"
     }
   ];
 
-  for (const m of migrations) {
+  for (const m of modifications) {
     try {
       await db.query(m.query);
       console.log('✅ Migración "' + m.name + '" aplicada o ya existente.');
