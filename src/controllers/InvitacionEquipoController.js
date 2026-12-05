@@ -17,6 +17,23 @@ class InvitacionEquipoController {
         }
     }
 
+    static async enviadasPorEquipo(req, res) {
+        try {
+            const equipoId = req.params.equipo_id;
+            const [invitaciones] = await db.query(`
+                SELECT ie.id, ie.de_usuario_id, ie.para_usuario_id, ie.equipo_id, ie.estado, ie.fecha_envio
+                FROM invitacion_equipo ie
+                JOIN equipo e ON ie.equipo_id = e.id
+                WHERE ie.equipo_id = ?
+                  AND ie.estado = 'pendiente'
+                  AND (ie.de_usuario_id = ? OR e.propietario_id = ?)
+            `, [equipoId, req.user.id, req.user.id]);
+            return res.json({ status: 200, message: 'Invitaciones enviadas obtenidas', data: { invitaciones } });
+        } catch (error) {
+            return res.status(500).json({ status: 500, message: 'Error', data: { detalles: error.message } });
+        }
+    }
+
     static async store(req, res) {
         try {
             const data = req.body;
