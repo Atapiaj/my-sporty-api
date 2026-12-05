@@ -76,24 +76,86 @@ class FaseController {
         }
     }
 
+    static async obtenerEquiposRestantes(connection, campeonato, existingFases, fallbackNumeroEquipos = null) {
+        if (existingFases.length > 0) {
+            return FaseController.calcularEquiposRestantesFase(existingFases[existingFases.length - 1]);
+        }
+
+        if (campeonato.numero_equipos != null) {
+            return parseInt(campeonato.numero_equipos, 10);
+        }
+
+        if (fallbackNumeroEquipos != null) {
+            return parseInt(fallbackNumeroEquipos, 10);
+        }
+
+        const [countRows] = await connection.query(
+            'SELECT COUNT(*) as total FROM miembros_campeonatos WHERE campeonato_id = ? AND activo = 1',
+            [campeonato.id]
+        );
+        return countRows[0]?.total || 0;
+    }
+
+    static validarReglaEquiposRestantes(tipoFase, equiposRestantes) {
+        const tipo = (tipoFase || 'fase_grupos').toLowerCase();
+        if (equiposRestantes == null || Number.isNaN(equiposRestantes)) {
+            return;
+        }
+        if (equiposRestantes <= 1) {
+            throw new Error('El campeonato ya cuenta con 1 solo equipo restante (campeón). No se pueden agregar más fases.');
+        }
+        if (equiposRestantes > 1 && equiposRestantes % 2 !== 0 && tipo !== 'liga') {
+            throw new Error('Cuando la cantidad de equipos restantes en el campeonato es impar y mayor a 1, solo se permite agregar la fase de Liga.');
+        }
+    }
+
     static async store(req, res) {
         const connection = await db.getConnection();
         try {
             await connection.beginTransaction();
 
             const data = req.body;
+            const [campRows] = await connection.query(
+                'SELECT id, propietario_id, numero_equipos FROM campeonato WHERE id = ?',
+                [data.campeonato_id]
+            );
+            if (!campRows[0]) {
+                await connection.rollback();
+                return res.status(404).json({ status: 404, message: 'Campeonato no encontrado' });
+            }
+
+            const campeonato = campRows[0];
+            if (req.user && String(campeonato.propietario_id) !== String(req.user.id)) {
+                await connection.rollback();
+                return res.status(403).json({ status: 403, message: 'Solo el administrador del campeonato puede agregar fases' });
+            }
+
+            const [existingFases] = await connection.query(
+                'SELECT * FROM fases WHERE campeonato_id = ? ORDER BY orden ASC, id ASC',
+                [data.campeonato_id]
+            );
+
+            const equiposRestantes = await FaseController.obtenerEquiposRestantes(
+                connection,
+                campeonato,
+                existingFases,
+                data.numero_equipos
+            );
+            const tipoFase = data.tipo || 'fase_grupos';
+            FaseController.validarReglaEquiposRestantes(tipoFase, equiposRestantes);
+
             const [result] = await connection.query(`
                 INSERT INTO fases (campeonato_id, nombre, orden, tipo, estado, fecha_inicio, fecha_fin, numero_equipos, numero_grupos, tamano_grupo, clasificados_por_grupo) 
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `, [
                 data.campeonato_id,
                 data.nombre,
-                data.orden || 1,
-                data.tipo || 'fase_grupos',
+                data.orden || existingFases.length + 1,
+                tipoFase,
                 data.estado || 'activo',
                 data.fecha_inicio || null,
                 data.fecha_fin || null,
-                data.numero_equipos || null,
+                data.numero_equipos || equiposRestantes || null,
                 data.numero_grupos || null,
                 data.tamano_grupo || null,
                 data.clasificados_por_grupo || null
@@ -122,6 +184,35 @@ class FaseController {
         try {
             const data = req.body;
             const id = req.params.id;
+            const [existingRows] = await db.query(
+                'SELECT f.*, c.propietario_id, c.numero_equipos as camp_numero_equipos FROM fases f JOIN campeonato c ON f.campeonato_id = c.id WHERE f.id = ?',
+                [id]
+            );
+            if (!existingRows[0]) {
+                return res.status(404).json({ status: 404, message: 'No encontrado' });
+            }
+
+            const existingFase = existingRows[0];
+            if (req.user && String(existingFase.propietario_id) !== String(req.user.id)) {
+                return res.status(403).json({ status: 403, message: 'Solo el administrador del campeonato puede modificar fases' });
+            }
+
+            const tipoFinal = data.tipo || existingFase.tipo;
+            const targetCampeonatoId = data.campeonato_id || existingFase.campeonato_id;
+            const [prevFases] = await db.query(
+                'SELECT * FROM fases WHERE campeonato_id = ? AND (orden < ? OR (orden = ? AND id < ?)) ORDER BY orden ASC, id ASC',
+                [targetCampeonatoId, data.orden ?? existingFase.orden, data.orden ?? existingFase.orden, id]
+            );
+            const equiposRestantes = prevFases.length > 0
+                ? FaseController.calcularEquiposRestantesFase(prevFases[prevFases.length - 1])
+                : (data.numero_equipos ?? existingFase.numero_equipos ?? existingFase.camp_numero_equipos);
+
+            try {
+                FaseController.validarReglaEquiposRestantes(tipoFinal, parseInt(equiposRestantes, 10));
+            } catch (validationError) {
+                return res.status(422).json({ status: 422, message: validationError.message });
+            }
+
             await db.query(`
                 UPDATE fases 
                 SET campeonato_id = COALESCE(?, campeonato_id), 
